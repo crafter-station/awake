@@ -1,8 +1,8 @@
 import chalk from "chalk";
 import { Command } from "commander";
-import { cancelAutoOff } from "../system/launchd.js";
-import { getBattery, isSleepDisabled } from "../system/pmset.js";
-import { clearState, readState } from "../system/state.js";
+import { withLock } from "../system/lock.js";
+import { getBattery } from "../system/pmset.js";
+import { realDeps, retire } from "../system/session.js";
 import { buildStatusPayload } from "../system/statusPayload.js";
 import { isSudoersConfigured } from "../system/sudoers.js";
 import {
@@ -30,17 +30,24 @@ Examples:
 
       try {
         requireMacOS();
-        const enabled = await isSleepDisabled();
-        let state = readState();
+        // Read the switch and the session under the lock `on` and `off` take, so
+        // the snapshot can't combine one command's sleep state with another
+        // command's session.
+        const deps = realDeps();
+        const snapshot = await withLock(async () => {
+          const enabled = await deps.isSleepDisabled();
+          const current = deps.readState();
+          // Self-heal: state file left behind but the switch is off.
+          if (!enabled && current) {
+            await retire(current, deps);
+            deps.clearState();
+            return { enabled, state: null };
+          }
+          return { enabled, state: current };
+        }, deps.lock);
+        const { enabled, state } = snapshot;
         const battery = await getBattery();
         const sudoersConfigured = isSudoersConfigured();
-
-        // Self-heal: state file left behind but the switch is off.
-        if (!enabled && state) {
-          await cancelAutoOff();
-          clearState();
-          state = null;
-        }
 
         const payload = buildStatusPayload(
           enabled,
