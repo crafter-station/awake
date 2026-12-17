@@ -1,5 +1,12 @@
 # @crafter/awake
 
+## 0.2.1
+
+### Patch Changes
+
+- df3eb06: Harden setup and `awake on`: install the sudoers rule without a user-writable temp file, use an absolute `rm` path on uninstall, and arm the auto-off timer before disabling sleep.
+- 9deb3c8: Serialize `awake on`, `awake off` and the auto-off timer behind a lock, bind each timer to the session that armed it, and restore the previous session or a retry timer when a switch fails.
+
 ## 0.2.0
 
 ### Minor Changes
