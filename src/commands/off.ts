@@ -1,9 +1,8 @@
 import chalk from "chalk";
-import { Command } from "commander";
-import { cancelAutoOff } from "../system/launchd.js";
+import { Command, Option } from "commander";
 import { notify } from "../system/notify.js";
-import { getBattery, isSleepDisabled, setSleepDisabled } from "../system/pmset.js";
-import { clearState, readState } from "../system/state.js";
+import { getBattery } from "../system/pmset.js";
+import { disable, realDeps } from "../system/session.js";
 import { buildStatusPayload } from "../system/statusPayload.js";
 import { isSudoersConfigured } from "../system/sudoers.js";
 import {
@@ -18,6 +17,18 @@ export function createOffCommand(): Command {
   const cmd = new Command("off")
     .description("Restore normal sleep (closing the lid sleeps the Mac)")
     .option("--if-expired", "Only turn off when the auto-off time has passed")
+    .addOption(
+      new Option(
+        "--token <id>",
+        "internal: the session this timer was armed for",
+      ).hideHelp(),
+    )
+    .addOption(
+      new Option(
+        "--label <id>",
+        "internal: the job label this timer runs under",
+      ).hideHelp(),
+    )
     .addHelpText(
       "after",
       `
@@ -27,40 +38,31 @@ Examples:
 
 --if-expired is used internally by the auto-off timer.`,
     )
-    .action(async (opts: { ifExpired?: boolean }) => {
+    .action(async (opts: { ifExpired?: boolean; token?: string; label?: string }) => {
       const globals = cmd.parent?.opts() as GlobalFlags;
       const format = resolveFormat(globals);
 
       try {
         requireMacOS();
-        const state = readState();
+        const ifExpired = Boolean(opts.ifExpired);
+        const { reason, wasEnabled } = await disable(
+          { ifExpired, token: opts.token, label: opts.label },
+          realDeps(),
+        );
 
-        if (opts.ifExpired) {
-          const until = state?.until ? new Date(state.until) : null;
-          if (!until || Date.now() < until.getTime()) {
-            // Timer fired early (RunAtLoad) or state is gone - nothing to do.
-            if (format === "json") {
-              printJson({ enabled: null, reason: "not_expired" });
-            } else {
-              console.log("\n  auto-off time has not passed - nothing to do\n");
-            }
-            return;
+        if (reason === "stale" || reason === "not_expired") {
+          // Either a timer that fired before its deadline (RunAtLoad) or one
+          // armed for a session `awake on` has since replaced. Leave whatever
+          // is running now alone.
+          if (format === "json") {
+            printJson({ enabled: null, reason });
+          } else {
+            console.log("\n  auto-off time has not passed - nothing to do\n");
           }
+          return;
         }
 
-        const wasEnabled = await isSleepDisabled();
-        if (wasEnabled) {
-          await setSleepDisabled(false);
-        }
-        clearState();
-
-        const reason = opts.ifExpired
-          ? "expired"
-          : wasEnabled
-            ? "manual"
-            : "already_off";
-
-        if (opts.ifExpired && wasEnabled) {
+        if (ifExpired && wasEnabled) {
           await notify(
             "Awake",
             "Auto-off: your Mac can sleep normally again.",
@@ -71,7 +73,7 @@ Examples:
           // Skip the extra battery lookup for the unattended --if-expired
           // path (launchd invokes this with no one reading it beyond the
           // log file) - only build the full snapshot for manual/menu calls.
-          if (opts.ifExpired) {
+          if (ifExpired) {
             printJson({ enabled: false, was_enabled: wasEnabled, reason });
           } else {
             const payload = buildStatusPayload(
@@ -95,10 +97,6 @@ Examples:
           }
           console.log("");
         }
-
-        // Last: when invoked by the launchd job itself, bootout kills this
-        // very process - everything above must already be done.
-        await cancelAutoOff();
       } catch (error) {
         handleError(error, format);
       }
